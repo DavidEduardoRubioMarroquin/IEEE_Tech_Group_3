@@ -22,29 +22,38 @@
  * THE SOFTWARE.
  *
  */
-
 #include <stdlib.h>
 #include <stdio.h>
-#include <string.h>
-
+#include "hardware/gpio.h"
 #include "bsp/board_api.h"
 #include "tusb.h"
-
 #include "usb_descriptors.h"
 
-//--------------------------------------------------------------------+
-// MACRO CONSTANT TYPEDEF PROTYPES
-//--------------------------------------------------------------------+
+// Button pin mapping
+#define BUTTON_A_PIN       0
+#define BUTTON_B_PIN       1
+#define BUTTON_X_PIN       2
+#define BUTTON_Y_PIN       3
+#define DPAD_UP_PIN        4
+#define DPAD_DOWN_PIN      5
+#define DPAD_LEFT_PIN      6
+#define DPAD_RIGHT_PIN     7
+#define BUTTON_LB_PIN      8
+#define BUTTON_RB_PIN      9
+#define BUTTON_SELECT_PIN  10
+#define BUTTON_START_PIN   11
 
-/* Blink pattern
- * - 250 ms  : device not mounted
- * - 1000 ms : device mounted
- * - 2500 ms : device is suspended
- */
-enum  {
-  BLINK_NOT_MOUNTED = 250,
-  BLINK_MOUNTED = 1000,
-  BLINK_SUSPENDED = 2500,
+uint8_t button_pins[12] = {
+    BUTTON_A_PIN, BUTTON_B_PIN, BUTTON_X_PIN, BUTTON_Y_PIN,
+    DPAD_UP_PIN, DPAD_DOWN_PIN, DPAD_LEFT_PIN, DPAD_RIGHT_PIN,
+    BUTTON_LB_PIN, BUTTON_RB_PIN, BUTTON_SELECT_PIN, BUTTON_START_PIN
+};
+
+// Blink intervals
+enum {
+    BLINK_NOT_MOUNTED = 250,
+    BLINK_MOUNTED     = 1000,
+    BLINK_SUSPENDED   = 2500
 };
 
 static uint32_t blink_interval_ms = BLINK_NOT_MOUNTED;
@@ -52,192 +61,97 @@ static uint32_t blink_interval_ms = BLINK_NOT_MOUNTED;
 void led_blinking_task(void);
 void hid_task(void);
 
-/*------------- MAIN -------------*/
 int main(void)
 {
-  board_init();
+    board_init();
+    tud_init(BOARD_TUD_RHPORT);
 
-  // init device stack on configured roothub port
-  tud_init(BOARD_TUD_RHPORT);
+    // Initialize buttons
+    for (int i = 0; i < 12; i++) {
+        gpio_init(button_pins[i]);
+        gpio_set_dir(button_pins[i], GPIO_IN);
+        gpio_pull_up(button_pins[i]);
+    }
 
-  if (board_init_after_tusb) {
-    board_init_after_tusb();
-  }
+    if (board_init_after_tusb) {
+        board_init_after_tusb();
+    }
 
-  while (1)
-  {
-    tud_task(); // tinyusb device task
-    led_blinking_task();
-
-    hid_task();
-  }
+    while (1) {
+        tud_task();
+        led_blinking_task();
+        hid_task();
+    }
 }
 
-//--------------------------------------------------------------------+
 // Device callbacks
-//--------------------------------------------------------------------+
+void tud_mount_cb(void) { blink_interval_ms = BLINK_MOUNTED; }
+void tud_umount_cb(void) { blink_interval_ms = BLINK_NOT_MOUNTED; }
+void tud_suspend_cb(bool remote_wakeup_en) { (void)remote_wakeup_en; blink_interval_ms = BLINK_SUSPENDED; }
+void tud_resume_cb(void) { blink_interval_ms = tud_mounted() ? BLINK_MOUNTED : BLINK_NOT_MOUNTED; }
 
-// Invoked when device is mounted
-void tud_mount_cb(void)
+// Send HID report
+static void send_hid_report(uint32_t btn_mask)
 {
-  blink_interval_ms = BLINK_MOUNTED;
+    if (!tud_hid_ready()) return;
+
+    hid_gamepad_report_t report = {0};
+
+    // D-Pad
+    bool up    = btn_mask & (1 << DPAD_UP_PIN);
+    bool down  = btn_mask & (1 << DPAD_DOWN_PIN);
+    bool left  = btn_mask & (1 << DPAD_LEFT_PIN);
+    bool right = btn_mask & (1 << DPAD_RIGHT_PIN);
+
+    if (up && right)       report.hat = GAMEPAD_HAT_UP_RIGHT;
+    else if (up && left)   report.hat = GAMEPAD_HAT_UP_LEFT;
+    else if (down && right) report.hat = GAMEPAD_HAT_DOWN_RIGHT;
+    else if (down && left)  report.hat = GAMEPAD_HAT_DOWN_LEFT;
+    else if (up)            report.hat = GAMEPAD_HAT_UP;
+    else if (down)          report.hat = GAMEPAD_HAT_DOWN;
+    else if (left)          report.hat = GAMEPAD_HAT_LEFT;
+    else if (right)         report.hat = GAMEPAD_HAT_RIGHT;
+    else                    report.hat = GAMEPAD_HAT_CENTERED;
+
+    // Buttons
+    report.buttons = 0;
+    if (btn_mask & (1 << BUTTON_A_PIN)) report.buttons |= (1 << 0);
+    if (btn_mask & (1 << BUTTON_B_PIN)) report.buttons |= (1 << 1);
+    if (btn_mask & (1 << BUTTON_X_PIN)) report.buttons |= (1 << 2);
+    if (btn_mask & (1 << BUTTON_Y_PIN)) report.buttons |= (1 << 3);
+    if (btn_mask & (1 << BUTTON_LB_PIN)) report.buttons |= (1 << 4);
+    if (btn_mask & (1 << BUTTON_RB_PIN)) report.buttons |= (1 << 5);
+    if (btn_mask & (1 << BUTTON_SELECT_PIN)) report.buttons |= (1 << 10);
+    if (btn_mask & (1 << BUTTON_START_PIN)) report.buttons |= (1 << 11);
+
+    tud_hid_report(REPORT_ID_GAMEPAD, &report, sizeof(report));
 }
 
-// Invoked when device is unmounted
-void tud_umount_cb(void)
-{
-  blink_interval_ms = BLINK_NOT_MOUNTED;
-}
-
-// Invoked when usb bus is suspended
-// remote_wakeup_en : if host allow us  to perform remote wakeup
-// Within 7ms, device must draw an average of current less than 2.5 mA from bus
-void tud_suspend_cb(bool remote_wakeup_en)
-{
-  (void) remote_wakeup_en;
-  blink_interval_ms = BLINK_SUSPENDED;
-}
-
-// Invoked when usb bus is resumed
-void tud_resume_cb(void)
-{
-  blink_interval_ms = tud_mounted() ? BLINK_MOUNTED : BLINK_NOT_MOUNTED;
-}
-
-//--------------------------------------------------------------------+
-// USB HID
-//--------------------------------------------------------------------+
-
-static void send_hid_report(uint8_t report_id, uint32_t btn)
-{
-  // skip if hid is not ready yet
-  if ( !tud_hid_ready() ) return;
-
-  switch(report_id)
-  {
-    case REPORT_ID_KEYBOARD:
-    {
-      // use to avoid send multiple consecutive zero report for keyboard
-      static bool has_keyboard_key = false;
-
-      if ( btn )
-      {
-        uint8_t keycode[6] = { 0 };
-        keycode[0] = HID_KEY_A;
-
-        tud_hid_keyboard_report(REPORT_ID_KEYBOARD, 0, keycode);
-        has_keyboard_key = true;
-      }else
-      {
-        // send empty key report if previously has key pressed
-        if (has_keyboard_key) tud_hid_keyboard_report(REPORT_ID_KEYBOARD, 0, NULL);
-        has_keyboard_key = false;
-      }
-    }
-    break;
-
-    case REPORT_ID_MOUSE:
-    {
-      int8_t const delta = 5;
-
-      // no button, right + down, no scroll, no pan
-      tud_hid_mouse_report(REPORT_ID_MOUSE, 0x00, delta, delta, 0, 0);
-    }
-    break;
-
-    case REPORT_ID_CONSUMER_CONTROL:
-    {
-      // use to avoid send multiple consecutive zero report
-      static bool has_consumer_key = false;
-
-      if ( btn )
-      {
-        // volume down
-        uint16_t volume_down = HID_USAGE_CONSUMER_VOLUME_DECREMENT;
-        tud_hid_report(REPORT_ID_CONSUMER_CONTROL, &volume_down, 2);
-        has_consumer_key = true;
-      }else
-      {
-        // send empty key report (release key) if previously has key pressed
-        uint16_t empty_key = 0;
-        if (has_consumer_key) tud_hid_report(REPORT_ID_CONSUMER_CONTROL, &empty_key, 2);
-        has_consumer_key = false;
-      }
-    }
-    break;
-
-    case REPORT_ID_GAMEPAD:
-    {
-      // use to avoid send multiple consecutive zero report for keyboard
-      static bool has_gamepad_key = false;
-
-      hid_gamepad_report_t report =
-      {
-        .x   = 0, .y = 0, .z = 0, .rz = 0, .rx = 0, .ry = 0,
-        .hat = 0, .buttons = 0
-      };
-
-      if ( btn )
-      {
-        report.hat = GAMEPAD_HAT_UP;
-        report.buttons = GAMEPAD_BUTTON_A;
-        tud_hid_report(REPORT_ID_GAMEPAD, &report, sizeof(report));
-
-        has_gamepad_key = true;
-      }else
-      {
-        report.hat = GAMEPAD_HAT_CENTERED;
-        report.buttons = 0;
-        if (has_gamepad_key) tud_hid_report(REPORT_ID_GAMEPAD, &report, sizeof(report));
-        has_gamepad_key = false;
-      }
-    }
-    break;
-
-    default: break;
-  }
-}
-
-// Every 10ms, we will sent 1 report for each HID profile (keyboard, mouse etc ..)
-// tud_hid_report_complete_cb() is used to send the next report after previous one is complete
+// HID task
 void hid_task(void)
 {
-  // Poll every 10ms
-  const uint32_t interval_ms = 10;
-  static uint32_t start_ms = 0;
+    static uint32_t last_ms = 0;
+    const uint32_t interval_ms = 10;
+    if (board_millis() - last_ms < interval_ms) return;
+    last_ms += interval_ms;
 
-  if ( board_millis() - start_ms < interval_ms) return; // not enough time
-  start_ms += interval_ms;
+    uint32_t btn_mask = 0;
+    for (int i = 0; i < 12; i++) {
+        if (!gpio_get(button_pins[i])) btn_mask |= (1 << i); // Active low
+    }
 
-  uint32_t const btn = board_button_read();
+    if (tud_suspended() && btn_mask) tud_remote_wakeup();
 
-  // Remote wakeup
-  if ( tud_suspended() && btn )
-  {
-    // Wake up host if we are in suspend mode
-    // and REMOTE_WAKEUP feature is enabled by host
-    tud_remote_wakeup();
-  }else
-  {
-    // Send the 1st of report chain, the rest will be sent by tud_hid_report_complete_cb()
-    send_hid_report(REPORT_ID_KEYBOARD, btn);
-  }
+    send_hid_report(btn_mask);
 }
 
-// Invoked when sent REPORT successfully to host
-// Application can use this to send the next report
-// Note: For composite reports, report[0] is report ID
+// Report complete callback
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint16_t len)
 {
-  (void) instance;
-  (void) len;
-
-  uint8_t next_report_id = report[0] + 1u;
-
-  if (next_report_id < REPORT_ID_COUNT)
-  {
-    send_hid_report(next_report_id, board_button_read());
-  }
+    (void)instance;
+    (void)report;
+    (void)len;
+    // No need to resend, hid_task handles polling
 }
 
 // Invoked when received GET_REPORT control request
